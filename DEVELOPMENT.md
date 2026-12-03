@@ -30,6 +30,7 @@ WordPress/WooCommerce plugin that syncs products from RepairShopr (RS) to WooCom
 - A null RS `sort_order` leaves the WooCommerce menu order unchanged. Tax status is not written to variations (WooCommerce uses the parent's).
 - A product disabled in RS is drafted. When it is re-enabled, only a draft created by this plugin is restored; an administrator's manual draft is preserved.
 - New products use the configured default status (draft, pending, or publish).
+- The `woo_rs_product_sync_skip_create` filter (`$skip, $rs_product, $source`) lets another plugin stop a new product being created for an RS item it is about to link itself; the sync logs `create_deferred` and changes nothing else. Woo Video RS Setup uses it while it creates a show's RS items.
 - The shared RepairShopr API limit is 160 calls per 60 seconds. Cron sync saves a category/page cursor and resumes after rate limiting.
 - Product writes use a database-backed lock, but the lock is held only for the fast DB-write path: the optional OpenAI rewrite is deferred until after the per-product lock is released.
 - OpenAI rewrites are throttled (default 25 per 60 seconds, configurable via `woo_rs_product_sync_openai_max_rewrites`). A failed or throttled rewrite is marked pending (`_rs_openai_rewrite_pending`) and retried on the next sync of that product.

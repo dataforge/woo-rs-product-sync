@@ -213,6 +213,20 @@ class WOO_RS_Product_Sync {
             return array( 'action' => 'skipped', 'wc_product_id' => $trashed_id, 'reason' => 'linked_product_trashed', 'status' => $trashed_status );
         }
 
+        /**
+         * Lets another plugin hold off creating a product for an RS item it is
+         * setting up and linking itself (e.g. a variation it adds moments later).
+         * Return true to skip creating it now; nothing else is skipped.
+         *
+         * @param bool   $skip       Default false.
+         * @param array  $rs_product RS product payload.
+         * @param string $source     'webhook', 'cron' or 'manual'.
+         */
+        if ( apply_filters( 'woo_rs_product_sync_skip_create', false, $rs_product, $source ) ) {
+            self::log_sync( $rs_product['id'], 0, 'skipped', $source, array( 'reason' => 'create_deferred' ) );
+            return array( 'action' => 'skipped', 'wc_product_id' => 0, 'reason' => 'create_deferred' );
+        }
+
         $new_id = self::create_product( $rs_product );
         if ( is_wp_error( $new_id ) ) {
             self::log_sync(
