@@ -107,8 +107,10 @@ class WOO_RS_Product_Sync {
     /**
      * Inner sync flow — runs while the per-product lock is held.
      *
-     * @param int|string $linked_product_id  WC product already resolved by the
-     *                                       category gate, or 0 to re-lookup.
+     * @param int|string $linked_product_id  WC product the category gate saw linked
+     *                                       (0 for none). The link is re-read under
+     *                                       the lock; this only guards against a link
+     *                                       that disappeared in between.
      */
     private static function sync_product_locked( $rs_product, $source, $linked_product_id = 0 ) {
         $sku_product_ids = self::find_products_by_sku( $rs_product['id'] );
@@ -138,7 +140,19 @@ class WOO_RS_Product_Sync {
             return array( 'action' => 'error', 'wc_product_id' => 0, 'error' => $error );
         }
 
-        $wc_product_id = $linked_product_id ? $linked_product_id : self::find_wc_product( $rs_product['id'] );
+        // Re-read under the lock: another sync may have changed the link meanwhile.
+        $wc_product_id = self::maybe_link_variation_by_sku( $rs_product, self::find_wc_product( $rs_product['id'] ), $source, $sku_product_ids );
+
+        // Linked when the category gate ran but gone now: never fall through to
+        // creating a product in a category this site does not sync.
+        if ( ! $wc_product_id && $linked_product_id && ! self::is_category_allowed( isset( $rs_product['product_category'] ) ? $rs_product['product_category'] : '' ) ) {
+            $error = new WP_Error(
+                'wc_product_not_found',
+                sprintf( __( 'WooCommerce product #%d no longer exists.', 'woo-rs-product-sync' ), (int) $linked_product_id )
+            );
+            self::log_sync( $rs_product['id'], (int) $linked_product_id, 'error', $source, array(), $error->get_error_code(), $error->get_error_message() );
+            return array( 'action' => 'error', 'wc_product_id' => (int) $linked_product_id, 'error' => $error );
+        }
 
         if ( $wc_product_id ) {
             $changes = self::update_product( $wc_product_id, $rs_product );
@@ -280,6 +294,97 @@ class WOO_RS_Product_Sync {
         ) );
 
         return $product_id ? (int) $product_id : 0;
+    }
+
+    /**
+     * Link a product variation whose SKU is this RS product ID.
+     *
+     * Variable products are commonly built by hand from products this plugin
+     * created: the first RS item's product becomes the parent (with its own SKU)
+     * and each RS item becomes a variation whose SKU is the RS product ID. The
+     * parent keeps the _rs_product_id it was created with, so without this the
+     * RS item keeps updating the parent (name, price) and never the variation.
+     *
+     * Only variations are linked automatically, and only when:
+     * - exactly one active product or variation has the SKU (duplicates still
+     *   go to the admin), its parent is not trashed, and it is not linked to a
+     *   different RS product; and
+     * - the RS item is either linked to nothing active (then only when its RS
+     *   category is one this site syncs, and the parent or a sibling variation is
+     *   already linked to RS, or this plugin's product for the RS item is in the
+     *   trash), or to that
+     *   variation's own parent (the link then moves from the parent to the
+     *   variation).
+     * Must run under the product lock (see sync_product_locked()).
+     * Simple products still need an admin's confirmation (link_wc_product_to_rs()).
+     *
+     * @return int The WC product the RS item is linked to now (0 for none).
+     */
+    private static function maybe_link_variation_by_sku( $rs_product, $linked_product_id, $source, $sku_ids ) {
+        $rs_id = (string) $rs_product['id'];
+        if ( 1 !== count( $sku_ids ) ) {
+            return $linked_product_id;
+        }
+        $variation_id = (int) $sku_ids[0];
+        if ( $variation_id === (int) $linked_product_id || 'product_variation' !== get_post_type( $variation_id ) ) {
+            return $linked_product_id;
+        }
+        $parent_id = (int) wp_get_post_parent_id( $variation_id );
+        if ( ! $parent_id || in_array( get_post_status( $parent_id ), array( false, 'trash', 'auto-draft' ), true ) ) {
+            return $linked_product_id;
+        }
+        $variation_link = (string) get_post_meta( $variation_id, '_rs_product_id', true );
+        if ( '' !== $variation_link && $rs_id !== $variation_link ) {
+            return $linked_product_id;
+        }
+        if ( $linked_product_id && (int) $linked_product_id !== $parent_id ) {
+            return $linked_product_id;
+        }
+        if ( ! $linked_product_id ) {
+            if ( ! self::is_category_allowed( isset( $rs_product['product_category'] ) ? $rs_product['product_category'] : '' ) ) {
+                return $linked_product_id;
+            }
+            // Require evidence of the hand-built workflow, so a variation that merely
+            // shares its SKU with an RS ID (or one an admin unlinked) is not claimed:
+            // its parent or a sibling variation is linked to RS, or this plugin's own
+            // product for this RS item was trashed in favour of the variation.
+            if ( ! self::product_family_is_linked( $parent_id ) && ! self::find_linked_product_any_status( $rs_id ) ) {
+                return $linked_product_id;
+            }
+        }
+
+        // Link the variation before unlinking the parent, so an interrupted request
+        // never leaves the RS item linked to neither.
+        if ( '' === $variation_link ) {
+            update_post_meta( $variation_id, '_rs_newly_linked', '1' );
+        }
+        update_post_meta( $variation_id, '_rs_product_id', $rs_id );
+        if ( $linked_product_id ) {
+            delete_post_meta( $parent_id, '_rs_product_id', $rs_id );
+        }
+        self::log_sync( $rs_id, $variation_id, 'linked', $source, array(
+            'reason'         => $linked_product_id ? 'moved_from_parent' : 'variation_sku',
+            'parent_product' => $parent_id,
+        ) );
+
+        return $variation_id;
+    }
+
+    /** Whether a variable product or any of its variations is linked to RS. */
+    private static function product_family_is_linked( $parent_id ) {
+        global $wpdb;
+        return (bool) $wpdb->get_var( $wpdb->prepare(
+            "SELECT 1
+             FROM {$wpdb->postmeta} AS postmeta
+             INNER JOIN {$wpdb->posts} AS posts ON posts.ID = postmeta.post_id
+             WHERE postmeta.meta_key = '_rs_product_id'
+               AND postmeta.meta_value <> ''
+               AND ( posts.ID = %d OR ( posts.post_parent = %d AND posts.post_type = 'product_variation' ) )
+               AND posts.post_status NOT IN ('trash', 'auto-draft')
+             LIMIT 1",
+            (int) $parent_id,
+            (int) $parent_id
+        ) );
     }
 
     /** Return every active WooCommerce product that uses a SKU. */
@@ -446,8 +551,12 @@ class WOO_RS_Product_Sync {
             }
         }
 
+        // The first sync after a variation is linked by SKU also fills a blank price
+        // with $0. Otherwise a blank price is left alone (see values_differ()).
+        $newly_linked = (bool) get_post_meta( $wc_product_id, '_rs_newly_linked', true );
+
         // Apply mapped fields and track changes
-        $changes = self::apply_fields( $product, $rs_product, false );
+        $changes = self::apply_fields( $product, $rs_product, false, $newly_linked );
 
         // Store the new raw RS description when it actually changed.
         if ( $rs_desc_changed ) {
@@ -491,8 +600,9 @@ class WOO_RS_Product_Sync {
             }
         }
 
-        // Tax status
-        if ( isset( $rs_product['taxable'] ) ) {
+        // Tax status. Variations always use their parent's tax status in
+        // WooCommerce, so it is not written to them.
+        if ( ! $is_variation && isset( $rs_product['taxable'] ) ) {
             $old_tax = $product->get_tax_status();
             $new_tax = $rs_product['taxable'] ? 'taxable' : 'none';
             if ( $old_tax !== $new_tax ) {
@@ -548,6 +658,9 @@ class WOO_RS_Product_Sync {
 
         // Update RS product ID meta for fallback lookups
         update_post_meta( $wc_product_id, '_rs_product_id', (string) $rs_product['id'] );
+        if ( $newly_linked && array_key_exists( 'price_retail', $rs_product ) ) {
+            delete_post_meta( $wc_product_id, '_rs_newly_linked' );
+        }
 
         return $changes;
     }
@@ -560,7 +673,7 @@ class WOO_RS_Product_Sync {
      * @param bool       $is_create  Whether this is a new product.
      * @return array Changes detected (empty array on create).
      */
-    private static function apply_fields( $product, $rs_product, $is_create ) {
+    private static function apply_fields( $product, $rs_product, $is_create, $newly_linked = false ) {
         $changes      = array();
         $is_variation = $product->is_type( 'variation' );
 
@@ -586,6 +699,12 @@ class WOO_RS_Product_Sync {
 
             $new_value = $rs_product[ $rs_key ];
 
+            // RS sends no sort order for most products: keep the WooCommerce order
+            // instead of resetting it to 0 on every sync.
+            if ( 'sort_order' === $rs_key && null === $new_value && ! $is_create ) {
+                continue;
+            }
+
             if ( $is_create ) {
                 $product->$setter( $new_value );
                 continue;
@@ -595,7 +714,7 @@ class WOO_RS_Product_Sync {
             $getter    = str_replace( 'set_', 'get_', $setter );
             $old_value = $product->$getter();
 
-            if ( self::values_differ( $old_value, $new_value, $rs_key ) ) {
+            if ( self::values_differ( $old_value, $new_value, $rs_key, $newly_linked ) ) {
                 $product->$setter( $new_value );
                 $changes[ $rs_key ] = array( 'old' => $old_value, 'new' => $new_value );
             }
@@ -719,9 +838,15 @@ class WOO_RS_Product_Sync {
     /**
      * Type-safe comparison of old and new values.
      */
-    private static function values_differ( $old, $new, $rs_key ) {
+    private static function values_differ( $old, $new, $rs_key, $newly_linked = false ) {
         // Price fields: float comparison with epsilon
         if ( in_array( $rs_key, array( 'price_retail' ), true ) ) {
+            // A blank price and $0 compare equal, so a variation just linked by SKU
+            // (maybe_link_variation_by_sku()) would never get RS's $0. Only then:
+            // elsewhere a blank price is an admin's choice (e.g. not for sale online).
+            if ( $newly_linked && ( null === $old || '' === $old ) && is_numeric( $new ) ) {
+                return true;
+            }
             $old_f = is_null( $old ) ? 0.0 : (float) $old;
             $new_f = is_numeric( $new ) ? (float) $new : 0.0;
             return abs( $old_f - $new_f ) > 0.0001;

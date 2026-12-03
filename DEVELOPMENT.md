@@ -25,6 +25,9 @@ WordPress/WooCommerce plugin that syncs products from RepairShopr (RS) to WooCom
 ## Important Behaviors
 
 - A WooCommerce product is updated only when its `_rs_product_id` meta matches the RS product ID; a matching SKU alone is not sufficient.
+  - Exception for variations: when exactly one active product has the RS ID as its SKU and it is a variation (not linked to another RS product), it is linked automatically (under the product lock), as long as the RS item is linked to that variation's own parent (the link then moves off the parent) or to nothing active, its RS category is mapped, and the parent or a sibling variation is linked to RS or the plugin's own product for that RS item is in the trash. This supports variable products built by hand from products the plugin created. Simple products still need an admin's confirmation.
+- A blank WooCommerce price is filled with RS's $0 only for a variation just linked by SKU (`_rs_newly_linked`, cleared once a price is synced). Anywhere else, including after an admin's Match, a blank price is left alone.
+- A null RS `sort_order` leaves the WooCommerce menu order unchanged. Tax status is not written to variations (WooCommerce uses the parent's).
 - A product disabled in RS is drafted. When it is re-enabled, only a draft created by this plugin is restored; an administrator's manual draft is preserved.
 - New products use the configured default status (draft, pending, or publish).
 - The shared RepairShopr API limit is 160 calls per 60 seconds. Cron sync saves a category/page cursor and resumes after rate limiting.
